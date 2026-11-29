@@ -950,7 +950,7 @@ def _sync_post_metrics(post, on_date: dt_date, *, provider=None, access_token: s
     except (QuotaExceededError, TokenExpiredError):
         raise
     except Exception as exc:
-        diagnostic = _record_analytics_error(account, exc, provider, post=post)
+        diagnostic = _record_post_analytics_error(account, post, exc, provider)
         logger.warning("get_post_metrics failed for post %s (%s): %s", post.id, account.platform, diagnostic or exc)
         _record_post_sync_failure([post.pk])
         return
@@ -1130,7 +1130,7 @@ def _sync_account_posts_individually(
             api_calls += 1
             failed += 1
             first_error = first_error or exc
-            diagnostic = _record_analytics_error(account, exc, provider, post=post)
+            diagnostic = _record_post_analytics_error(account, post, exc, provider)
             if diagnostic:
                 post_errors.append(diagnostic)
             logger.debug("get_post_metrics failed for post %s (%s): %s", post.id, account.platform, exc)
@@ -1238,27 +1238,31 @@ def _account_metrics_poll_allowed(account, now):
     return bool(claimed)
 
 
-def _record_analytics_error(account, exc, provider, *, account_metrics=False, post=None):
-    if account.platform == "instagram":
-        from providers.meta_insights import is_meta_object_unavailable
+def _record_post_analytics_error(account, post, exc, provider):
+    if account.platform != "instagram":
+        _record_analytics_error(account, exc, provider)
+        return None
+    from providers.meta_insights import is_meta_object_unavailable
 
+    unavailable = is_meta_object_unavailable(exc)
+    if not unavailable:
+        _record_analytics_error(account, exc, provider)
+    # Preserve the account verdict for unavailable individual objects.
+    # The caller records each attempt and logs one summary per account.
+    payload = getattr(exc, "raw_response", None)
+    error = payload.get("error") if isinstance(payload, dict) else None
+    error = error if isinstance(error, dict) else {}
+    values = (getattr(exc, "status_code", None), error.get("code"), error.get("error_subcode"))
+    status, code, subcode = (v if type(v) is int else None for v in values)
+    media = post.platform_post_id if str(post.platform_post_id).isdecimal() else post.pk
+    return f"media={media} status={status} meta_code={code} meta_subcode={subcode} object_unavailable={unavailable}"
+
+
+def _record_analytics_error(account, exc, provider, *, account_metrics=False):
+    if account.platform == "instagram":
         from .instagram_access import record_failure
 
-        if post is None:
-            record_failure(account, exc, provider)
-            return None
-        unavailable = is_meta_object_unavailable(exc)
-        if not unavailable:
-            record_failure(account, exc, provider)
-        # Preserve the account verdict for unavailable individual objects.
-        # The caller records each attempt and logs one summary per account.
-        payload = getattr(exc, "raw_response", None)
-        error = payload.get("error") if isinstance(payload, dict) else None
-        error = error if isinstance(error, dict) else {}
-        values = (getattr(exc, "status_code", None), error.get("code"), error.get("error_subcode"))
-        status, code, subcode = (v if type(v) is int else None for v in values)
-        media = post.platform_post_id if str(post.platform_post_id).isdecimal() else post.pk
-        return f"media={media} status={status} meta_code={code} meta_subcode={subcode} object_unavailable={unavailable}"
+        record_failure(account, exc, provider)
     elif account.platform == "google_business" and _google_service_disabled(exc):
         if account_metrics:
             _set_google_analytics_state(account, "attention_required", "service_disabled")
