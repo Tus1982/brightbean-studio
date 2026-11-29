@@ -645,8 +645,24 @@ def test_get_post_metrics_reports_batched_insights_failure_for_each_metric():
     assert metrics.reach == 0
     assert metrics.clicks == 0
     assert metrics.comments == 1
-    assert metrics.extra["reactions"] == 0
+    assert metrics.extra["reactions"] is None
     assert "post_total_media_view_unique" in metrics.extra["insight_errors"]
+
+
+def test_inaccessible_object_and_insights_do_not_report_a_successful_snapshot():
+    provider = FacebookProvider({"page_id": "page-1"})
+    provider._request = MagicMock(side_effect=APIError("Object unavailable", status_code=400))
+    with pytest.raises(APIError, match="neither engagement counts nor post insights"):
+        provider.get_post_metrics("page-token", "123")
+
+
+@pytest.mark.parametrize("failure_at", ["fields", "insights"])
+def test_facebook_service_failures_reach_the_sync_engine(failure_at):
+    provider = FacebookProvider({})
+    responses = [_resp({"comments": {"summary": {"total_count": 1}}})] if failure_at == "insights" else []
+    provider._request = MagicMock(side_effect=[*responses, APIError("Service unavailable", status_code=503)])
+    with pytest.raises(APIError, match="Service unavailable"):
+        provider.get_post_metrics("page-token", "page_post")
 
 
 def test_publish_comment_reconstructs_page_scoped_facebook_post_id():

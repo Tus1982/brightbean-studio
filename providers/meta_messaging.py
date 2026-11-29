@@ -107,6 +107,20 @@ class InstagramMessageBatch(list[InboxMessage]):
         self.poll_state = poll_state
 
 
+def log_instagram_poll_error(channel: str, exc: Exception) -> None:
+    """Expose Graph's numeric diagnostics without logging private response data."""
+    raw = getattr(exc, "raw_response", None)
+    error = raw.get("error") if isinstance(raw, dict) else None
+    error = error if isinstance(error, dict) else {}
+    codes = [getattr(exc, "status_code", None), error.get("code"), error.get("error_subcode")]
+    logger.warning(
+        "Instagram %s poll failed: error_type=%s status=%s meta_code=%s meta_subcode=%s",
+        channel,
+        type(exc).__name__,
+        *(value if isinstance(value, int) else None for value in codes),
+    )
+
+
 def meta_subscription_needs_reconnect(exc: Exception) -> bool:
     """Recognize auth/permission failures without treating every 400 as auth."""
     if isinstance(exc, TokenExpiredError | OAuthError):
@@ -136,7 +150,7 @@ def fetch_instagram_page_messages(
     """
     started = time.monotonic()
     remaining_calls = 100
-    messages = []
+    messages: list[InboxMessage] = []
     state = poll_state if isinstance(poll_state, dict) else {}
     if state.get("page_id") != str(page_id) or state.get("owner_id") != str(owner_id):
         state = {}
@@ -146,20 +160,30 @@ def fetch_instagram_page_messages(
     listed_conversations = bool(conversations or conversation_after)
     seen_conversation_cursors = {conversation_after} if conversation_after else set()
     seen_message_cursors = {message_after} if message_after else set()
+    interrupted = False
 
     def page(url, params, after):
-        nonlocal remaining_calls
+        nonlocal remaining_calls, interrupted
         query = {**params, "limit": 100}
         if after:
             query["after"] = after
         remaining_calls -= 1
-        return request(
-            "GET",
-            url,
-            access_token=access_token,
-            params=query,
-            timeout=max(0.1, min(20 - (time.monotonic() - started), 10)),
-        ).json()
+        try:
+            return request(
+                "GET",
+                url,
+                access_token=access_token,
+                params=query,
+                timeout=max(0.1, min(20 - (time.monotonic() - started), 10)),
+            ).json()
+        except APIError as exc:
+            if not messages:
+                raise
+            # Commit the messages already read alongside the cursor of the
+            # failed request. A retry can resume without losing this batch.
+            interrupted = True
+            log_instagram_poll_error("DM", exc)
+            return None
 
     def next_cursor(data, seen):
         paging = data.get("paging") or {}
@@ -178,6 +202,8 @@ def fetch_instagram_page_messages(
                 {"platform": "instagram", "fields": "id"},
                 conversation_after,
             )
+            if data is None:
+                break
             conversations = [str(convo["id"]) for convo in data.get("data", []) if convo.get("id")]
             conversation_after = next_cursor(data, seen_conversation_cursors)
             listed_conversations = True
@@ -188,6 +214,8 @@ def fetch_instagram_page_messages(
             {"fields": "id,message,from,created_time,attachments"},
             message_after,
         )
+        if data is None:
+            break
         for msg in data.get("data", []):
             sender = msg.get("from") or {}
             sender_id = str(sender.get("id") or "")
@@ -215,7 +243,8 @@ def fetch_instagram_page_messages(
             seen_message_cursors.clear()
     continuation = {}
     if conversations or conversation_after or not listed_conversations:
-        logger.warning("Instagram DM poll reached its bounded request/time budget")
+        if not interrupted:
+            logger.warning("Instagram DM poll reached its bounded request/time budget")
         continuation = {
             "page_id": str(page_id),
             "owner_id": str(owner_id),

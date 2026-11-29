@@ -781,12 +781,18 @@ class FacebookProvider(SocialProvider):
     def get_post_metrics(self, access_token: str, post_id: str) -> PostMetrics:
         fields, insight_candidates = self._resolve_post_fields(access_token, post_id)
         values, errors, insight_post_id = self._get_post_insights(access_token, insight_candidates)
+        if errors and not any(key in fields for key in ("comments", "reactions", "shares")):
+            # The sync engine writes a snapshot and clears its failure counter on
+            # every normal return. An inaccessible object is not a measured zero.
+            raise APIError(
+                "Facebook returned neither engagement counts nor post insights.", platform=self.platform_name
+            )
 
-        reactions = values.get("post_reactions_by_type_total", {})
-        if isinstance(reactions, dict) and reactions:
+        reactions = values.get("post_reactions_by_type_total")
+        if isinstance(reactions, dict):
             reactions_total = sum(reactions.values())
         else:
-            reactions_total = fields.get("reactions", {}).get("summary", {}).get("total_count", 0)
+            reactions_total = fields.get("reactions", {}).get("summary", {}).get("total_count")
 
         comments = self._summary_total(fields, "comments")
         shares = self._share_count(fields)
@@ -841,8 +847,9 @@ class FacebookProvider(SocialProvider):
                     params={"metric": metric},
                 )
             except APIError as exc:
+                if exc.status_code is not None and exc.status_code != 400:
+                    raise
                 errors_by_post_id[post_id] = str(exc)
-                logger.warning("Skipping unsupported Facebook post insights at %s: %s", endpoint, exc)
                 continue
             return parse_insights_response(resp.json()), {}, post_id
 
@@ -865,6 +872,8 @@ class FacebookProvider(SocialProvider):
                 )
                 return fields_resp.json()
             except APIError as exc:
+                if exc.status_code is not None and exc.status_code != 400:
+                    raise
                 logger.debug("Facebook post %s fields unavailable: %s", post_id, exc)
                 if "post_id" not in str(exc):
                     # Only the invalid-`post_id`-field error is worth retrying

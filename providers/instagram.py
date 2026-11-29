@@ -25,6 +25,7 @@ from .meta_messaging import (
     build_send_payload,
     enabled,
     fetch_instagram_page_messages,
+    log_instagram_poll_error,
     merge_page_message_subscription,
     meta_subscription_needs_reconnect,
     require_message_id,
@@ -635,7 +636,7 @@ class InstagramProvider(SocialProvider):
                     messages.poll_state = batch.poll_state
             except Exception as exc:
                 failures.append(exc)
-                logger.warning("Instagram %s poll failed: error_type=%s", label, type(exc).__name__)
+                log_instagram_poll_error(label, exc)
         if failures and not messages and messages.poll_state is None:
             raise failures[0]
         return messages
