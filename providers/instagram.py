@@ -21,6 +21,7 @@ from .meta_comments import (
 )
 from .meta_insights import fetch_insights_safe
 from .meta_messaging import (
+    InstagramDMReadError,
     InstagramMessageBatch,
     build_send_payload,
     enabled,
@@ -627,6 +628,7 @@ class InstagramProvider(SocialProvider):
 
     def get_messages(self, access_token: str, since: datetime | None = None) -> list[InboxMessage]:
         messages = InstagramMessageBatch()
+        self.dm_page_permission_denied = False
         failures = []
         for label, fetch in (("comment", self._fetch_media_comments), ("DM", self._fetch_direct_messages)):
             try:
@@ -635,11 +637,36 @@ class InstagramProvider(SocialProvider):
                 if isinstance(batch, InstagramMessageBatch):
                     messages.poll_state = batch.poll_state
             except Exception as exc:
+                if isinstance(exc, InstagramDMReadError) and exc.edge == "conversations" and exc.status_code == 403:
+                    self.dm_page_permission_denied = True
                 failures.append(exc)
                 log_instagram_poll_error(label, exc)
         if failures and not messages and messages.poll_state is None:
             raise failures[0]
         return messages
+
+    def dm_access_checks(self, access_token: str) -> dict[str, bool | None]:
+        """Inspect only grant names and the Page/account pair; expose booleans, never IDs."""
+        scopes = self.get_granted_scopes(access_token)
+        checks = {
+            name: None if scopes is None else name in scopes
+            for name in ("instagram_basic", "instagram_manage_messages", "pages_manage_metadata")
+        }
+        checks["page_messaging_task_at_connect"] = self.credentials.get("messaging_access")
+        try:
+            identity = self._request(
+                "GET",
+                f"{BASE_URL}/me",
+                access_token=access_token,
+                params={"fields": "id,instagram_business_account{id}"},
+            ).json()
+            page = identity.get("id")
+            instagram = (identity.get("instagram_business_account") or {}).get("id")
+            checks["page_matches"] = str(page) == str(self.credentials["page_id"]) if page else None
+            checks["instagram_matches"] = str(instagram) == str(self.credentials["ig_user_id"]) if instagram else None
+        except Exception:
+            checks["page_matches"] = checks["instagram_matches"] = None
+        return checks
 
     def _fetch_direct_messages(self, access_token: str, since: datetime | None = None) -> list[InboxMessage]:
         page_id = self.credentials.get("page_id")

@@ -107,6 +107,30 @@ class InstagramMessageBatch(list[InboxMessage]):
         self.poll_state = poll_state
 
 
+class InstagramDMReadError(APIError):
+    """Graph denied or interrupted a known edge. Only its label is safe to log."""
+
+    def __init__(self, edge: str, error: APIError):
+        super().__init__(
+            "Instagram DM read failed",
+            status_code=error.status_code,
+            platform=error.platform,
+            raw_response=error.raw_response,
+            retryable=error.retryable,
+        )
+        self.edge = edge
+
+    @property
+    def thread_permission_denied(self):
+        detail = self.raw_response.get("error")
+        return (
+            self.edge == "messages"
+            and self.status_code == 403
+            and isinstance(detail, dict)
+            and detail.get("code") == 230
+        )
+
+
 def log_instagram_poll_error(channel: str, exc: Exception) -> None:
     """Expose Graph's numeric diagnostics without logging private response data."""
     raw = getattr(exc, "raw_response", None)
@@ -114,10 +138,11 @@ def log_instagram_poll_error(channel: str, exc: Exception) -> None:
     error = error if isinstance(error, dict) else {}
     codes = [getattr(exc, "status_code", None), error.get("code"), error.get("error_subcode")]
     logger.warning(
-        "Instagram %s poll failed: error_type=%s status=%s meta_code=%s meta_subcode=%s",
+        "Instagram %s poll failed: error_type=%s status=%s meta_code=%s meta_subcode=%s edge=%s",
         channel,
         type(exc).__name__,
         *(value if isinstance(value, int) else None for value in codes),
+        exc.edge if isinstance(exc, InstagramDMReadError) else "unknown",
     )
 
 
@@ -162,7 +187,11 @@ def fetch_instagram_page_messages(
     seen_message_cursors = {message_after} if message_after else set()
     interrupted = False
 
-    def page(url, params, after):
+    denied_thread = None
+    read_thread = False
+    resumed = bool(state)
+
+    def page(edge, object_id, params, after):
         nonlocal remaining_calls, interrupted
         query = {**params, "limit": 100}
         if after:
@@ -171,18 +200,19 @@ def fetch_instagram_page_messages(
         try:
             return request(
                 "GET",
-                url,
+                f"{base_url}/{object_id}/{edge}",
                 access_token=access_token,
                 params=query,
                 timeout=max(0.1, min(20 - (time.monotonic() - started), 10)),
             ).json()
         except APIError as exc:
-            if not messages:
-                raise
+            failure = InstagramDMReadError(edge, exc)
+            if failure.thread_permission_denied or not messages:
+                raise failure from exc
             # Commit the messages already read alongside the cursor of the
             # failed request. A retry can resume without losing this batch.
             interrupted = True
-            log_instagram_poll_error("DM", exc)
+            log_instagram_poll_error("DM", failure)
             return None
 
     def next_cursor(data, seen):
@@ -196,9 +226,15 @@ def fetch_instagram_page_messages(
     while remaining_calls and time.monotonic() - started < 20:
         if not conversations:
             if listed_conversations and not conversation_after:
-                break
+                if not (resumed and denied_thread and not read_thread):
+                    break
+                # A saved cursor may point only to inaccessible threads. Start one
+                # fresh pass within the same budget before declaring the inbox unreadable.
+                resumed = False
+                seen_conversation_cursors.clear()
             data = page(
-                f"{base_url}/{page_id}/conversations",
+                "conversations",
+                page_id,
                 {"platform": "instagram", "fields": "id"},
                 conversation_after,
             )
@@ -209,13 +245,26 @@ def fetch_instagram_page_messages(
             listed_conversations = True
             continue
         convo_id = conversations[0]
-        data = page(
-            f"{base_url}/{convo_id}/messages",
-            {"fields": "id,message,from,created_time,attachments"},
-            message_after,
-        )
+        try:
+            data = page(
+                "messages",
+                convo_id,
+                {"fields": "id,message,from,created_time,attachments"},
+                message_after,
+            )
+        except InstagramDMReadError as exc:
+            if not exc.thread_permission_denied:
+                raise
+            # A recipient's 230 cannot prevent other conversations from syncing.
+            # It is eligible for a retry when the next walk lists conversations again.
+            denied_thread = exc
+            conversations.pop(0)
+            message_after = None
+            seen_message_cursors.clear()
+            continue
         if data is None:
             break
+        read_thread = True
         for msg in data.get("data", []):
             sender = msg.get("from") or {}
             sender_id = str(sender.get("id") or "")
@@ -252,6 +301,10 @@ def fetch_instagram_page_messages(
             "conversation_after": conversation_after,
             "message_after": message_after,
         }
+    if denied_thread:
+        if not read_thread and not continuation:
+            raise denied_thread
+        log_instagram_poll_error("DM", denied_thread)
     return InstagramMessageBatch(messages, poll_state=continuation)
 
 

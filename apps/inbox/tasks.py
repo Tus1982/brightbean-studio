@@ -8,6 +8,7 @@ from typing import Any
 
 from background_task import background
 from django.conf import settings
+from django.core.cache import cache
 from django.db import transaction
 from django.db.models import Count
 from django.db.models.fields.json import KT
@@ -21,6 +22,7 @@ from apps.social_accounts.models import SocialAccount
 from providers import get_provider
 from providers.exceptions import ProviderError, QuotaExceededError, TokenExpiredError
 from providers.google_errors import google_error_reasons
+from providers.instagram import InstagramProvider
 
 from .models import InboxMessage, InboxSLAConfig
 from .sentiment import analyze_sentiment
@@ -43,6 +45,18 @@ _DEEP_SWEEP_PLATFORMS = ("youtube",)
 # One, because accounts can come due together and a cycle that swept all of
 # them would spend in one pass what the routine early exit saves over a week.
 _DEEP_SWEEPS_PER_CYCLE = 1
+
+
+def _log_instagram_dm_access(account, provider):
+    """Check a Page-level denial at most hourly; keep token and inbox contents out of diagnostics."""
+    if not isinstance(provider, InstagramProvider) or not getattr(provider, "dm_page_permission_denied", False):
+        return
+    try:
+        if cache.add(f"instagram:dm-access-check:{account.pk}", True, timeout=3600):
+            checks = provider.dm_access_checks(account.oauth_access_token)
+            logger.warning("Instagram DM authorization check: %s", checks)
+    except Exception as exc:
+        logger.warning("Instagram DM authorization check unavailable: error_type=%s", type(exc).__name__)
 
 
 def _provider_failure_details(exc: Exception) -> tuple[int | None, str]:
@@ -445,6 +459,7 @@ class InboxSyncEngine:
             # pages it read before the failure, and a tally that only counted
             # successes would understate the day's spend exactly when it
             # matters most.
+            _log_instagram_dm_access(account, provider)
             self._record_spend(provider, account, spend)
 
         if messages is None:

@@ -403,3 +403,101 @@ def test_subscription_combines_both_channels_reconnect_requirements(comment_erro
         instance.subscribe_webhooks("page-token", "ig-1")
     assert failure.value.needs_reconnect is needs_reconnect
     assert instance._request.call_count >= 2
+
+
+def test_a_denied_thread_cannot_starve_a_readable_sibling(caplog):
+    instance = provider()
+    denial = APIError("private response", status_code=403, raw_response={"error": {"code": 230}})
+    instance._request = MagicMock(
+        side_effect=[
+            response({"data": [{"id": "restricted-thread"}, {"id": "accessible-thread"}]}),
+            denial,
+            response({"data": [{"id": "deliverable", "created_time": "2026-10-12T10:00:00Z", "from": {"id": "peer"}}]}),
+        ]
+    )
+    batch = instance._fetch_direct_messages("token")
+    assert [message.platform_message_id for message in batch] == ["deliverable"]
+    assert batch.poll_state == {}
+    assert "edge=messages" in caplog.text and "meta_code=230" in caplog.text
+    assert "restricted-thread" not in caplog.text and "private response" not in caplog.text
+
+
+@pytest.mark.parametrize("code", [230, 200])
+def test_page_permission_failure_stays_visible_and_keeps_its_scope(code, caplog):
+    instance = provider()
+    instance._fetch_media_comments = MagicMock(return_value=[])
+    instance._request = MagicMock(
+        side_effect=APIError("private response", status_code=403, raw_response={"error": {"code": code}})
+    )
+    with pytest.raises(APIError):
+        instance.get_messages("token")
+    assert instance._request.call_count == 1
+    assert "edge=conversations" in caplog.text
+    assert "private response" not in caplog.text
+
+
+def test_a_wholly_denied_thread_batch_is_not_reported_as_an_empty_inbox(caplog):
+    instance = provider()
+    instance._fetch_media_comments = MagicMock(return_value=[])
+    instance._request = MagicMock(
+        side_effect=[
+            response({"data": [{"id": "restricted-thread"}]}),
+            APIError("private response", status_code=403, raw_response={"error": {"code": 230}}),
+        ]
+    )
+    with pytest.raises(APIError):
+        instance.get_messages("token")
+    assert "edge=messages" in caplog.text
+
+
+def test_a_stale_denied_tail_rechecks_the_page_for_readable_threads():
+    instance = provider()
+    instance.credentials["instagram_dm_poll_state"] = {
+        "page_id": "page-1",
+        "owner_id": "ig-1",
+        "conversations": ["denied"],
+    }
+    instance._request = MagicMock(
+        side_effect=[
+            APIError("private", status_code=403, raw_response={"error": {"code": 230}}),
+            response({"data": [{"id": "readable"}]}),
+            response({"data": [{"id": "ok", "created_time": "2026-10-12T10:00:00Z", "from": {"id": "peer"}}]}),
+        ]
+    )
+    batch = instance._fetch_direct_messages("token")
+    assert [message.platform_message_id for message in batch] == ["ok"]
+    assert batch.poll_state == {}
+
+
+def test_page_access_check_is_scoped_read_only_and_logs_only_facts(caplog):
+    from types import SimpleNamespace
+
+    from django.core.cache import cache
+
+    from apps.inbox.tasks import _log_instagram_dm_access
+
+    instance = provider()
+    instance._fetch_media_comments = MagicMock(return_value=["retained comment"])
+    instance._request = MagicMock(
+        side_effect=[
+            APIError("private response", status_code=403, raw_response={"error": {"code": 230}}),
+            response({"data": {"scopes": ["instagram_basic", "pages_manage_metadata"]}}),
+            response({"id": "page-1", "instagram_business_account": {"id": "ig-1"}}),
+        ]
+    )
+    assert instance.get_messages("private-token") == ["retained comment"]
+    account = SimpleNamespace(pk="fake-test-account", oauth_access_token="private-token")
+    cache.delete(f"instagram:dm-access-check:{account.pk}")
+    try:
+        _log_instagram_dm_access(account, instance)
+        _log_instagram_dm_access(account, instance)
+        assert instance._request.call_count == 3
+        calls = instance._request.call_args_list
+        assert all(call.args[0] == "GET" for call in calls)
+        assert calls[1].args[1].endswith("/debug_token") and calls[2].args[1].endswith("/me")
+        assert calls[2].kwargs["params"] == {"fields": "id,instagram_business_account{id}"}
+        assert "'instagram_manage_messages': False" in caplog.text
+        assert "'page_matches': True" in caplog.text and "'instagram_matches': True" in caplog.text
+        assert all(value not in caplog.text for value in ("private-token", "private response", "page-1", "ig-1"))
+    finally:
+        cache.delete(f"instagram:dm-access-check:{account.pk}")
