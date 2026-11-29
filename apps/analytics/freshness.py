@@ -61,6 +61,15 @@ def account_freshness(
         last = AccountInsightsSnapshot.objects.filter(social_account=account).aggregate(latest=Max("captured_at"))[
             "latest"
         ]
+    if account.platform == "google_business":
+        reason = account.analytics_error_reason
+        if account.analytics_needs_reconnect and reason == "insufficient_scope":
+            return last, None
+        awaiting_probe = reason in {"service_disabled", "access_denied"} or (
+            account.analytics_needs_reconnect and not reason
+        )
+        if awaiting_probe and account.analytics_checked_at:
+            return last, max(timezone.now(), account.analytics_checked_at + _ACCOUNT_SYNC_INTERVAL)
     if last is None:
         return None, timezone.now() + _FIRST_POLL_DELAY
     return last, last + _ACCOUNT_SYNC_INTERVAL
