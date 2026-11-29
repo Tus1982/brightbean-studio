@@ -53,7 +53,7 @@ def google_error_reasons(body: dict) -> set[str]:
     if not isinstance(error, dict):
         return set()
 
-    reasons = set()
+    reasons: set[str] = set()
     for key in ("errors", "details"):
         entries = error.get(key)
         if isinstance(entries, list):
