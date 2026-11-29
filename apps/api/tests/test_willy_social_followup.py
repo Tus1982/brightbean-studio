@@ -89,3 +89,31 @@ def test_review_failure_is_explicit_and_bounded_success(workspace, client_for):
         resolve.return_value.get_reviews.return_value = {"average_rating": 4.6, "reviews": [], "troncato": False}
         r = client.get(f"/api/v1/accounts/{google.id}/google/reviews?limite=1")
         assert r.status_code == 200 and r.json()["average_rating"] == 4.6
+
+
+@pytest.mark.parametrize(
+    ("code", "detail"),
+    [
+        ("service_disabled", "disabled or unused in the calling project"),
+        ("access_denied", "did not identify a missing OAuth scope"),
+        ("insufficient_scope", "insufficient OAuth scopes"),
+    ],
+)
+def test_google_reads_show_last_recorded_diagnosis_and_distinct_attempt_time(workspace, client_for, code, detail):
+    from apps.analytics.models import AccountInsightsSnapshot
+
+    account = shared._account(workspace, "google_business")
+    client = client_for(account)
+    url = f"/api/v1/analytics/accounts/{account.pk}?days=7"
+    assert "no snapshot" in client.get(url).json()["unavailable_reason"].lower()
+    stamp = timezone.now()
+    account.analytics_error_reason, account.analytics_checked_at = code, stamp
+    account.save(update_fields=["analytics_error_reason", "analytics_checked_at"])
+    payload = client.get(url).json()
+    assert not payload["analytics_available"] and payload["captured_at"] is None
+    assert detail in payload["unavailable_reason"]
+    assert f"Latest recorded check attempt: {stamp.isoformat()}" in payload["unavailable_reason"]
+
+    AccountInsightsSnapshot.objects.create(social_account=account, metric_key="clicks", date=stamp.date(), value=0)
+    measured = client.get(url).json()
+    assert measured["analytics_available"] and measured["unavailable_reason"] is None

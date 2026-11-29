@@ -77,11 +77,21 @@ def build_account_analytics(account: SocialAccount, days: int) -> AccountAnalyti
     )
     reason = None
     if captured_at is None:
-        reason = (
-            "TikTok account analytics are intentionally unavailable: only per-video metrics with video.list are supported."
-            if account.platform == "tiktok"
-            else "Not read: no snapshot in the requested window. Check platform analytics permissions and sync logs."
-        )
+        reason = "Not read: no snapshot in the requested window. Check platform analytics permissions and sync logs."
+        if account.platform == "tiktok":
+            reason = "TikTok account analytics are intentionally unavailable: only per-video metrics with video.list are supported."
+        elif account.platform == "google_business":
+            recorded = {
+                "service_disabled": "Google reported the Business Profile Performance API disabled or unused in the calling project.",
+                "access_denied": "Google denied access to performance data; the error did not identify a missing OAuth scope.",
+                "insufficient_scope": "Google reported insufficient OAuth scopes for performance data.",
+            }.get(account.analytics_error_reason)
+            if recorded:
+                reason = f"No snapshot in this window. Last recorded diagnosis: {recorded}"
+                if account.analytics_checked_at:
+                    # This timestamp also moves when the scheduler claims a
+                    # retry, before that new request has returned a diagnosis.
+                    reason += f" Latest recorded check attempt: {account.analytics_checked_at.isoformat()}."
     hero = [
         DerivedMetricResponse.from_derived(card["metric"], card["label"], card["derived"])
         for card in hero_cards(account, days, bundle=bundle)
