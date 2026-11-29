@@ -129,13 +129,37 @@ def test_poll_walks_both_cursors_and_ignores_own_messages():
 
 
 @pytest.mark.parametrize("failed_half", ["dm", "comments"])
-def test_partial_poll_failure_keeps_the_other_half(failed_half):
+def test_partial_poll_failure_keeps_the_other_half(failed_half, caplog):
     instance = provider()
     instance._fetch_direct_messages = MagicMock(return_value=["dm"])
     instance._fetch_media_comments = MagicMock(return_value=["comments"])
     fetch = instance._fetch_direct_messages if failed_half == "dm" else instance._fetch_media_comments
-    fetch.side_effect = APIError("private payload")
+    fetch.side_effect = APIError(
+        "private payload", status_code=400, raw_response={"error": {"code": 100, "error_subcode": 33}}
+    )
     assert instance.get_messages("token") == ["comments" if failed_half == "dm" else "dm"]
+    assert "status=400 meta_code=100 meta_subcode=33" in caplog.text
+    assert "private payload" not in caplog.text
+
+
+def test_mid_poll_graph_error_commits_prior_messages_and_resumes_at_failed_page():
+    first = provider()
+    first._request = MagicMock(
+        side_effect=[
+            response({"data": [{"id": "first"}, {"id": "later"}]}),
+            response({"data": [{"id": "m1", "from": {"id": "customer"}, "created_time": "2026-10-12T10:00:00Z"}]}),
+            APIError("temporary outage", status_code=503),
+        ]
+    )
+    batch = first._fetch_direct_messages("page-token")
+    assert [m.platform_message_id for m in batch] == ["m1"]
+    assert batch.poll_state["conversations"] == ["later"]
+
+    second = provider()
+    second.credentials["instagram_dm_poll_state"] = batch.poll_state
+    second._request = MagicMock(return_value=response({"data": []}))
+    assert second._fetch_direct_messages("page-token").poll_state == {}
+    assert second._request.call_args.args[1].endswith("/later/messages")
 
 
 @pytest.mark.parametrize("text", ["", " " * 2, "a" * 1001, "🙂" * 251])
