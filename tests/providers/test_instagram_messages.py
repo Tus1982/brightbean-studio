@@ -418,7 +418,7 @@ def test_a_denied_thread_cannot_starve_a_readable_sibling(caplog):
     batch = instance._fetch_direct_messages("token")
     assert [message.platform_message_id for message in batch] == ["deliverable"]
     assert batch.poll_state == {}
-    assert "edge=messages" in caplog.text and "meta_code=230" in caplog.text
+    assert "edge=messages outcome=partial_read" in caplog.text and "meta_code=230" in caplog.text
     assert "restricted-thread" not in caplog.text and "private response" not in caplog.text
 
 
@@ -432,7 +432,7 @@ def test_page_permission_failure_stays_visible_and_keeps_its_scope(code, caplog)
     with pytest.raises(APIError):
         instance.get_messages("token")
     assert instance._request.call_count == 1
-    assert "edge=conversations" in caplog.text
+    assert "edge=conversations outcome=failed" in caplog.text
     assert "private response" not in caplog.text
 
 

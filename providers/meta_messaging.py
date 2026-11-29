@@ -131,18 +131,19 @@ class InstagramDMReadError(APIError):
         )
 
 
-def log_instagram_poll_error(channel: str, exc: Exception) -> None:
+def log_instagram_poll_error(channel: str, exc: Exception, *, outcome: str = "failed") -> None:
     """Expose Graph's numeric diagnostics without logging private response data."""
     raw = getattr(exc, "raw_response", None)
     error = raw.get("error") if isinstance(raw, dict) else None
     error = error if isinstance(error, dict) else {}
     codes = [getattr(exc, "status_code", None), error.get("code"), error.get("error_subcode")]
     logger.warning(
-        "Instagram %s poll failed: error_type=%s status=%s meta_code=%s meta_subcode=%s edge=%s",
+        "Instagram %s poll failed: error_type=%s status=%s meta_code=%s meta_subcode=%s edge=%s outcome=%s",
         channel,
         type(exc).__name__,
         *(value if isinstance(value, int) else None for value in codes),
         exc.edge if isinstance(exc, InstagramDMReadError) else "unknown",
+        outcome,
     )
 
 
@@ -212,7 +213,7 @@ def fetch_instagram_page_messages(
             # Commit the messages already read alongside the cursor of the
             # failed request. A retry can resume without losing this batch.
             interrupted = True
-            log_instagram_poll_error("DM", failure)
+            log_instagram_poll_error("DM", failure, outcome="resumable")
             return None
 
     def next_cursor(data, seen):
@@ -304,7 +305,7 @@ def fetch_instagram_page_messages(
     if denied_thread:
         if not read_thread and not continuation:
             raise denied_thread
-        log_instagram_poll_error("DM", denied_thread)
+        log_instagram_poll_error("DM", denied_thread, outcome="partial_read" if read_thread else "resumable")
     return InstagramMessageBatch(messages, poll_state=continuation)
 
 
