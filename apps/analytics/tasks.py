@@ -950,8 +950,8 @@ def _sync_post_metrics(post, on_date: dt_date, *, provider=None, access_token: s
     except (QuotaExceededError, TokenExpiredError):
         raise
     except Exception as exc:
-        _record_analytics_error(account, exc, provider, post=post)
-        logger.warning("get_post_metrics failed for post %s (%s): %s", post.id, account.platform, exc)
+        diagnostic = _record_analytics_error(account, exc, provider, post=post)
+        logger.warning("get_post_metrics failed for post %s (%s): %s", post.id, account.platform, diagnostic or exc)
         _record_post_sync_failure([post.pk])
         return
     _record_instagram_success(account)
@@ -1111,6 +1111,7 @@ def _sync_account_posts_individually(
     youtube_generation = account.youtube_data_generation if account.platform == "youtube" else None
     synced = failed = api_calls = 0
     first_error = None
+    post_errors = []
     for post in posts:
         if deadline is not None and timezone.now() >= deadline:
             logger.warning(
@@ -1129,7 +1130,9 @@ def _sync_account_posts_individually(
             api_calls += 1
             failed += 1
             first_error = first_error or exc
-            _record_analytics_error(account, exc, provider, post=post)
+            diagnostic = _record_analytics_error(account, exc, provider, post=post)
+            if diagnostic:
+                post_errors.append(diagnostic)
             logger.debug("get_post_metrics failed for post %s (%s): %s", post.id, account.platform, exc)
             _record_post_sync_failure([post.pk], timezone.now())
             continue
@@ -1145,12 +1148,12 @@ def _sync_account_posts_individually(
 
     if first_error is not None:
         logger.warning(
-            "analytics: %s of %s post metric fetches failed for %s (%s) — first error: %s",
+            "analytics: %s of %s post metric fetches failed for %s (%s) — %s",
             failed,
             synced + failed,
             account,
             account.platform,
-            first_error,
+            "; ".join(post_errors) if post_errors else f"first error: {first_error}",
         )
     return synced, failed, api_calls
 
@@ -1241,24 +1244,21 @@ def _record_analytics_error(account, exc, provider, *, account_metrics=False, po
 
         from .instagram_access import record_failure
 
-        if post is not None:
-            payload = getattr(exc, "raw_response", None)
-            error = payload.get("error") if isinstance(payload, dict) else None
-            error = error if isinstance(error, dict) else {}
-            codes = (getattr(exc, "status_code", None), error.get("code"), error.get("error_subcode"))
-            unavailable = is_meta_object_unavailable(exc)
-            logger.warning(
-                "Instagram post insights refused: post=%s media=%s status=%s meta_code=%s meta_subcode=%s object_unavailable=%s",
-                post.pk,
-                post.platform_post_id if str(post.platform_post_id).isdecimal() else "unknown",
-                *(value if type(value) is int else None for value in codes),
-                unavailable,
-            )
-            # One inaccessible or expired object must not downgrade the account
-            # or discard its other snapshots. The caller records the post retry.
-            if unavailable:
-                return
-        record_failure(account, exc, provider)
+        if post is None:
+            record_failure(account, exc, provider)
+            return None
+        unavailable = is_meta_object_unavailable(exc)
+        if not unavailable:
+            record_failure(account, exc, provider)
+        # Preserve the account verdict for unavailable individual objects.
+        # The caller records each attempt and logs one summary per account.
+        payload = getattr(exc, "raw_response", None)
+        error = payload.get("error") if isinstance(payload, dict) else None
+        error = error if isinstance(error, dict) else {}
+        values = (getattr(exc, "status_code", None), error.get("code"), error.get("error_subcode"))
+        status, code, subcode = (v if type(v) is int else None for v in values)
+        media = post.platform_post_id if str(post.platform_post_id).isdecimal() else post.pk
+        return f"media={media} status={status} meta_code={code} meta_subcode={subcode} object_unavailable={unavailable}"
     elif account.platform == "google_business" and _google_service_disabled(exc):
         if account_metrics:
             _set_google_analytics_state(account, "attention_required", "service_disabled")
