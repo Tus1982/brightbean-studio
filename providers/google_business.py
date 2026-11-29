@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 
 from .base import SocialProvider
 from .exceptions import APIError, OAuthError, PublishError
+from .google_errors import GoogleDailyMetricsUnavailableError
 from .types import (
     AccountMetrics,
     AccountProfile,
@@ -371,7 +372,7 @@ class GoogleBusinessProvider(SocialProvider):
                     key = "clicks" if metric == "WEBSITE_CLICKS" else "impressions"
                     metrics[key] = metrics.get(key, 0) + sum(values)
         if observed != set(requested):
-            raise APIError(
+            raise GoogleDailyMetricsUnavailableError(
                 "Google returned no daily metric data (possibly not finalized yet)", platform=self.platform_name
             )
         return AccountMetrics(followers=None, impressions=metrics.get("impressions", 0), extra={"metrics": metrics})

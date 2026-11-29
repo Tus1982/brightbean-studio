@@ -30,6 +30,7 @@ from django.db.models import F, Q
 from django.utils import timezone
 
 from providers.exceptions import APIError, QuotaExceededError, TokenExpiredError
+from providers.google_errors import GoogleDailyMetricsUnavailableError, google_error_message, google_error_reasons
 
 logger = logging.getLogger(__name__)
 
@@ -685,6 +686,10 @@ def _sync_account_metrics(
         end = datetime.combine(target, time.max, tzinfo=tz)
         try:
             metrics = provider.get_account_metrics(access_token, (start, end))
+        except GoogleDailyMetricsUnavailableError:
+            # Google's reporting day may not yet be finalized. Try the older
+            # missing days without writing synthetic zeroes for this one.
+            continue
         except NotImplementedError:
             return
         except (QuotaExceededError, TokenExpiredError):
@@ -693,10 +698,14 @@ def _sync_account_metrics(
             # per-day warning that the hourly cron quietly forgets.
             raise
         except Exception as exc:
-            _record_analytics_error(account, exc, provider)
+            _record_analytics_error(account, exc, provider, account_metrics=True)
             logger.warning("get_account_metrics failed for %s on %s: %s", account, target, exc)
             return
         _record_instagram_success(account)
+        if account.platform == "google_business" and (
+            account.analytics_needs_reconnect or account.analytics_error_reason
+        ):
+            _set_google_analytics_state(account, "ready", "")
         _refresh_follower_count(account, metrics)
         fetched_followers = getattr(metrics, "followers", None)
         if fetched_followers is not None:
@@ -1166,13 +1175,86 @@ def _refresh_follower_count(account, metrics) -> None:
     account.save(update_fields=["follower_count", "updated_at"])
 
 
-def _record_analytics_error(account, exc, provider):
+def _google_service_disabled(exc):
+    body = getattr(exc, "raw_response", None)
+    if not isinstance(body, dict):
+        return False
+    message = google_error_message(body).lower()
+    return bool(
+        {"service_disabled", "accessnotconfigured"} & google_error_reasons(body)
+        or ("api has not been used in project" in message and "it is disabled" in message)
+    )
+
+
+def _set_google_analytics_state(account, status, reason):
+    # A different worker or reconnect may already have superseded this attempt.
+    now = timezone.now()
+    changed = (
+        type(account)
+        .objects.filter(
+            pk=account.pk,
+            analytics_checked_at=account.analytics_checked_at,
+            analytics_needs_reconnect=account.analytics_needs_reconnect,
+        )
+        .update(
+            analytics_checked_at=now,
+            analytics_status=status,
+            analytics_error_reason=reason,
+            analytics_needs_reconnect=status == "reconnect_required",
+        )
+    )
+    if changed:
+        account.analytics_checked_at = now
+        account.analytics_status = status
+        account.analytics_error_reason = reason
+        account.analytics_needs_reconnect = status == "reconnect_required"
+
+
+def _account_metrics_poll_allowed(account, now):
+    if account.platform != "google_business":
+        return not account.analytics_needs_reconnect
+    legacy_refusal = account.analytics_needs_reconnect and not account.analytics_error_reason
+    if not legacy_refusal and account.analytics_error_reason not in {"service_disabled", "access_denied"}:
+        return not account.analytics_needs_reconnect
+    # One read per day while a project API is disabled, or to classify an old
+    # ambiguous reconnect flag. The claim itself never clears a credential flag.
+    if account.analytics_checked_at and account.analytics_checked_at > now - timedelta(days=1):
+        return False
+    claimed = (
+        type(account)
+        .objects.filter(
+            pk=account.pk,
+            analytics_checked_at=account.analytics_checked_at,
+            analytics_error_reason=account.analytics_error_reason,
+            analytics_needs_reconnect=account.analytics_needs_reconnect,
+        )
+        .update(analytics_checked_at=now)
+    )
+    if claimed:
+        account.analytics_checked_at = now
+    return bool(claimed)
+
+
+def _record_analytics_error(account, exc, provider, *, account_metrics=False):
     if account.platform == "instagram":
         from .instagram_access import record_failure
 
         record_failure(account, exc, provider)
+    elif account.platform == "google_business" and _google_service_disabled(exc):
+        if account_metrics:
+            _set_google_analytics_state(account, "attention_required", "service_disabled")
     elif _is_insufficient_scope(exc):
-        _mark_needs_reconnect(account)
+        if account.platform == "google_business" and account_metrics:
+            # PERMISSION_DENIED can also mean a project or location access
+            # problem. Only an explicit scope refusal calls for new consent.
+            if "scope" in str(exc).lower() or "access_token_scope_insufficient" in google_error_reasons(
+                getattr(exc, "raw_response", {}) or {}
+            ):
+                _set_google_analytics_state(account, "reconnect_required", "insufficient_scope")
+            else:
+                _set_google_analytics_state(account, "attention_required", "access_denied")
+        else:
+            _mark_needs_reconnect(account)
 
 
 def _record_instagram_success(account):
@@ -1412,9 +1494,9 @@ def _sync_one_account(account, on_date, now, *, cache, force_today=False, deadli
                     end_date=report_end,
                     captured_at__gte=now - timedelta(hours=24),
                 ).exists()
-            if not account.analytics_needs_reconnect and (
+            if (
                 force_today or not has_today_rows or _needs_empty_follower_count_refresh(account)
-            ):
+            ) and _account_metrics_poll_allowed(account, now):
                 try:
                     _sync_account_metrics(
                         account,

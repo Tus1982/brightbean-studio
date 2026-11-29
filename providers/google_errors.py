@@ -19,6 +19,13 @@ import re
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .exceptions import APIError
+
+
+class GoogleDailyMetricsUnavailableError(APIError):
+    """Google has not returned all requested metrics for this reporting day."""
+
+
 # A daily (or otherwise hard) budget is gone. Nothing will work again until the
 # window rolls over, so the right response is to stop calling until then.
 QUOTA_REASONS = frozenset({"quotaexceeded", "dailylimitexceeded"})
@@ -36,20 +43,23 @@ _TAG_RE = re.compile(r"<[^>]+>")
 
 
 def google_error_reasons(body: dict) -> set[str]:
-    """Lower-cased ``error.errors[].reason`` values, plus ``error.status``.
+    """Lower-cased reasons from errors and RPC ErrorInfo details, plus error.status.
 
     Both are read because neither is reliably present: the Data API populates
     ``errors[].reason`` while the Analytics API leans on ``status``
     (``"UNAUTHENTICATED"``), and a single response can carry both.
     """
-    error = (body or {}).get("error")
+    error = body.get("error") if isinstance(body, dict) else None
     if not isinstance(error, dict):
         return set()
 
-    reasons = set()
-    for item in error.get("errors") or []:
-        if isinstance(item, dict) and item.get("reason"):
-            reasons.add(str(item["reason"]).lower())
+    reasons: set[str] = set()
+    for key in ("errors", "details"):
+        entries = error.get(key)
+        if isinstance(entries, list):
+            reasons.update(
+                str(item["reason"]).lower() for item in entries if isinstance(item, dict) and item.get("reason")
+            )
     if error.get("status"):
         reasons.add(str(error["status"]).lower())
     return reasons

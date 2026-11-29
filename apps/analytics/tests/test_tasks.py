@@ -1424,3 +1424,74 @@ class TestTheQuotaStormEndToEnd:
         assert all(p.analytics_failure_count == 0 for p in posts)
         assert all(p.analytics_attempted_at is None for p in posts)
         assert all(_post_cadence_due(p, platform="youtube") for p in posts)
+
+
+@pytest.mark.django_db
+def test_google_disabled_service_recovers_legacy_flag_without_reconnecting(workspace):
+    from apps.analytics.models import AccountInsightsSnapshot
+    from apps.analytics.tasks import _account_metrics_poll_allowed, _record_analytics_error, _sync_account_metrics
+    from providers.google_errors import GoogleDailyMetricsUnavailableError
+    from providers.types import AccountMetrics
+
+    account = SocialAccount.objects.create(
+        workspace=workspace,
+        platform="google_business",
+        account_name="Shop",
+        account_platform_id="location",
+        analytics_needs_reconnect=True,
+    )
+    now = timezone.now()
+    second_worker = SocialAccount.objects.get(pk=account.pk)
+    assert _account_metrics_poll_allowed(account, now)
+    assert not _account_metrics_poll_allowed(second_worker, now)
+    account.refresh_from_db()
+    assert account.analytics_needs_reconnect  # A claim is not evidence about the grant.
+    refused = APIError(
+        "PERMISSION_DENIED",
+        status_code=403,
+        platform="Google Business",
+        raw_response={"error": {"status": "PERMISSION_DENIED", "details": [{"reason": "SERVICE_DISABLED"}]}},
+    )
+    _record_analytics_error(account, refused, None, account_metrics=True)
+    account.refresh_from_db()
+    assert not account.analytics_needs_reconnect
+    assert account.analytics_status == "attention_required"
+    assert account.analytics_error_reason == "service_disabled"
+    assert not _account_metrics_poll_allowed(account, now + timedelta(hours=23))
+    assert _account_metrics_poll_allowed(account, now + timedelta(days=1, minutes=1))
+    yesterday = now.date() - timedelta(days=1)
+    provider = MagicMock()
+    provider.get_account_metrics.side_effect = [
+        GoogleDailyMetricsUnavailableError("Today is not finalized"),
+        AccountMetrics(followers=None, extra={"metrics": {"clicks": 0, "impressions": 3}}),
+        GoogleDailyMetricsUnavailableError("No older readings"),
+    ]
+    _sync_account_metrics(account, now.date(), provider=provider, access_token="fixture")
+    account.refresh_from_db()
+    assert account.analytics_status == "ready"
+    assert not account.analytics_needs_reconnect
+    assert not AccountInsightsSnapshot.objects.filter(social_account=account, date=now.date()).exists()
+    assert AccountInsightsSnapshot.objects.get(social_account=account, date=yesterday, metric_key="clicks").value == 0
+
+
+@pytest.mark.django_db
+def test_google_confirmed_missing_scope_still_requires_consent(workspace):
+    from apps.analytics.tasks import _account_metrics_poll_allowed, _record_analytics_error
+
+    account = SocialAccount.objects.create(
+        workspace=workspace, platform="google_business", account_name="Shop", account_platform_id="location"
+    )
+    error = APIError(
+        "Insufficient authentication scopes", status_code=403, raw_response={"error": {"status": "PERMISSION_DENIED"}}
+    )
+    _record_analytics_error(account, error, None, account_metrics=True)
+    account.refresh_from_db()
+    assert account.analytics_needs_reconnect and account.analytics_error_reason == "insufficient_scope"
+    assert not _account_metrics_poll_allowed(account, timezone.now() + timedelta(days=3))
+
+    ambiguous = APIError("PERMISSION_DENIED", status_code=403, raw_response={"error": {"status": "PERMISSION_DENIED"}})
+    _record_analytics_error(account, ambiguous, None, account_metrics=True)
+    account.refresh_from_db()
+    assert not account.analytics_needs_reconnect
+    assert account.analytics_error_reason == "access_denied"
+    assert _account_metrics_poll_allowed(account, timezone.now() + timedelta(days=3))
