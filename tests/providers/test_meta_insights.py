@@ -133,3 +133,43 @@ def test_parse_insights_response_prefers_lifetime_when_metric_name_repeats():
         "post_media_view": 32741,
         "post_total_media_view_unique": 21105,
     }
+
+
+def test_instagram_oauthexception_on_an_invalid_metric_does_not_hide_later_readable_metrics():
+    denied_metric = APIError(
+        'Graph 400: {"error":{"message":"metric must be one of the supported values","type":"OAuthException","code":100}}',
+        status_code=400,
+        raw_response={
+            "error": {"message": "metric must be one of the supported values", "type": "OAuthException", "code": 100}
+        },
+    )
+    request = MagicMock(side_effect=[denied_metric, _resp({"data": [{"name": "reach", "values": [{"value": 42}]}]})])
+    values, errors = fetch_insights_safe(
+        request,
+        platform="Instagram",
+        endpoint="/media-1/insights",
+        access_token="token",
+        metrics=["unsupported", "reach"],
+        require_success=True,
+    )
+    assert values == {"reach": 42} and set(errors) == {"unsupported"}
+
+
+def test_media_object_error_stops_metric_probes_even_without_localized_permission_words():
+    refused = APIError(
+        "Oggetto non disponibile",
+        status_code=400,
+        raw_response={"error": {"type": "GraphMethodException", "code": 100, "error_subcode": 33}},
+    )
+    request = MagicMock(side_effect=refused)
+    with pytest.raises(APIError) as failure:
+        fetch_insights_safe(
+            request,
+            platform="Instagram",
+            endpoint="/media-1/insights",
+            access_token="token",
+            metrics=["reach", "views"],
+            require_success=True,
+        )
+    assert failure.value is refused
+    assert request.call_count == 1

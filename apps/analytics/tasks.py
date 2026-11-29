@@ -950,7 +950,7 @@ def _sync_post_metrics(post, on_date: dt_date, *, provider=None, access_token: s
     except (QuotaExceededError, TokenExpiredError):
         raise
     except Exception as exc:
-        _record_analytics_error(account, exc, provider)
+        _record_analytics_error(account, exc, provider, post=post)
         logger.warning("get_post_metrics failed for post %s (%s): %s", post.id, account.platform, exc)
         _record_post_sync_failure([post.pk])
         return
@@ -1129,7 +1129,7 @@ def _sync_account_posts_individually(
             api_calls += 1
             failed += 1
             first_error = first_error or exc
-            _record_analytics_error(account, exc, provider)
+            _record_analytics_error(account, exc, provider, post=post)
             logger.debug("get_post_metrics failed for post %s (%s): %s", post.id, account.platform, exc)
             _record_post_sync_failure([post.pk], timezone.now())
             continue
@@ -1235,10 +1235,29 @@ def _account_metrics_poll_allowed(account, now):
     return bool(claimed)
 
 
-def _record_analytics_error(account, exc, provider, *, account_metrics=False):
+def _record_analytics_error(account, exc, provider, *, account_metrics=False, post=None):
     if account.platform == "instagram":
+        from providers.meta_insights import is_meta_object_unavailable
+
         from .instagram_access import record_failure
 
+        if post is not None:
+            payload = getattr(exc, "raw_response", None)
+            error = payload.get("error") if isinstance(payload, dict) else None
+            error = error if isinstance(error, dict) else {}
+            codes = (getattr(exc, "status_code", None), error.get("code"), error.get("error_subcode"))
+            unavailable = is_meta_object_unavailable(exc)
+            logger.warning(
+                "Instagram post insights refused: post=%s media=%s status=%s meta_code=%s meta_subcode=%s object_unavailable=%s",
+                post.pk,
+                post.platform_post_id if str(post.platform_post_id).isdecimal() else "unknown",
+                *(value if type(value) is int else None for value in codes),
+                unavailable,
+            )
+            # One inaccessible or expired object must not downgrade the account
+            # or discard its other snapshots. The caller records the post retry.
+            if unavailable:
+                return
         record_failure(account, exc, provider)
     elif account.platform == "google_business" and _google_service_disabled(exc):
         if account_metrics:

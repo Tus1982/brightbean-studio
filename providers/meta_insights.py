@@ -16,7 +16,6 @@ META_PERMISSION_ERROR_MARKERS = (
     "authorization",
     "authorized",
     "insufficient",
-    "oauth",
     "permission",
     "permissions",
     "scope",
@@ -44,26 +43,30 @@ def parse_insights_response(data: dict[str, Any]) -> dict[str, Any]:
     return values
 
 
+def is_meta_object_unavailable(exc: Exception) -> bool:
+    """Meta cannot expose this Graph object or its insights edge to this caller."""
+    if not isinstance(exc, APIError) or exc.status_code != 400 or not isinstance(exc.raw_response, dict):
+        return False
+    error = exc.raw_response.get("error")
+    if not isinstance(error, dict) or error.get("code") != 100:
+        return False
+    return (
+        error.get("error_subcode") == 33
+        or "tried accessing nonexisting field (insights)" in str(error.get("message", "")).lower()
+    )
+
+
 def is_meta_permission_error(exc: APIError) -> bool:
     """Return true for Meta auth/scope errors that should trigger reconnect handling."""
     error = exc.raw_response.get("error") if isinstance(exc.raw_response, dict) else None
     error = error if isinstance(error, dict) else {}
     code = error.get("code")
-    message = " ".join(
-        str(value)
-        for value in (
-            error.get("message"),
-            error.get("type"),
-            error.get("error_user_msg"),
-            exc,
-        )
-        if value
-    ).lower()
-
-    if code in META_PERMISSION_ERROR_CODES:
+    if code in META_PERMISSION_ERROR_CODES or exc.status_code in (401, 403):
         return True
-    if exc.status_code == 403:
-        return True
+    # Graph also calls invalid metric values "OAuthException"; the exception
+    # type or its serialized envelope alone says nothing about the grant.
+    detail = " ".join(str(error[key]) for key in ("message", "error_user_msg") if error.get(key))
+    message = (detail or str(exc)).lower()
     return any(marker in message for marker in META_PERMISSION_ERROR_MARKERS)
 
 
@@ -89,7 +92,7 @@ def fetch_insights_safe(
         try:
             resp = request("GET", endpoint, access_token=access_token, params=params)
         except APIError as exc:
-            if is_meta_permission_error(exc):
+            if is_meta_object_unavailable(exc) or is_meta_permission_error(exc):
                 raise
             first_error = first_error or exc
             errors[metric] = str(exc)
