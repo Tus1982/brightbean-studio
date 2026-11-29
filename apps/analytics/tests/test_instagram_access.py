@@ -414,3 +414,35 @@ def test_user_permission_api_reads_person_statuses():
     assert provider.get_user_granted_scopes("USER") == {"instagram_manage_insights"}
     assert provider._request.call_args.args[1].endswith("/me/permissions")
     assert provider._request.call_args.kwargs["access_token"] == "USER"
+
+
+@pytest.mark.parametrize("single_post", [True, False])
+def test_unavailable_historical_media_preserves_account_verdict_and_post_snapshot(account, single_post, caplog):
+    now = timezone.now()
+    record_status(account, SocialAccount.AnalyticsStatus.READY)
+    pp = PlatformPost.objects.create(
+        post=Post.objects.create(workspace=account.workspace, caption="History"),
+        social_account=account,
+        status="published",
+        platform_post_id="18000000000000001",
+        published_at=now - timedelta(days=10),
+    )
+    snapshot = PostInsightsSnapshot.objects.create(platform_post=pp, metric_key="likes", date=now.date(), value=25)
+    provider = provider_for(account)
+    provider.get_post_metrics = MagicMock(
+        side_effect=APIError(
+            "Unsupported get request",
+            status_code=400,
+            raw_response={"error": {"code": 100, "error_subcode": 33, "type": "GraphMethodException"}},
+        )
+    )
+    if single_post:
+        tasks._sync_post_metrics(pp, now.date(), provider=provider, access_token="USER-TOKEN")
+    else:
+        assert tasks._sync_account_posts(account, provider, "USER-TOKEN", [pp], now.date()) == (0, 1, 1)
+    pp.refresh_from_db()
+    account.refresh_from_db()
+    snapshot.refresh_from_db()
+    assert pp.analytics_failure_count == 1 and snapshot.value == 25
+    assert account.analytics_status == SocialAccount.AnalyticsStatus.READY
+    assert "meta_code=100 meta_subcode=33" in caplog.text and pp.platform_post_id in caplog.text
