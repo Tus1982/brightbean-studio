@@ -150,7 +150,7 @@ def fetch_instagram_page_messages(
     """
     started = time.monotonic()
     remaining_calls = 100
-    messages = []
+    messages: list[InboxMessage] = []
     state = poll_state if isinstance(poll_state, dict) else {}
     if state.get("page_id") != str(page_id) or state.get("owner_id") != str(owner_id):
         state = {}
